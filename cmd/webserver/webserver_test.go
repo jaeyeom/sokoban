@@ -511,3 +511,103 @@ func TestStaleVersionReturnsConflictWithLatestState(t *testing.T) {
 		t.Fatalf("conflict response = %+v, want version 1 and grid %q", r2, r1.Grid)
 	}
 }
+
+func TestMethodAndGameIDValidation(t *testing.T) {
+	created := 0
+	s := &Server{
+		createStorage: func(string) logic.Storage {
+			created++
+			return &logic.InMemoryStorage{}
+		},
+		levels: []byte("#####\n#O..#\n#####\n"),
+	}
+
+	for _, method := range []string{http.MethodPut, http.MethodDelete, http.MethodHead} {
+		w := httptest.NewRecorder()
+		req := httptest.NewRequest(method, "/game/valid-id", nil)
+		s.handleGame(w, req)
+		if w.Code != http.StatusMethodNotAllowed {
+			t.Fatalf("method %s status = %d, want 405", method, w.Code)
+		}
+	}
+
+	for _, id := range []string{"", "../secret", "a/b", "bad%20id", strings.Repeat("a", maxGameIDLength+1)} {
+		w := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/game/"+id, strings.NewReader(`{"action":"."}`))
+		s.handleGame(w, req)
+		if w.Code != http.StatusBadRequest {
+			t.Fatalf("gameID %q status = %d, want 400", id, w.Code)
+		}
+	}
+
+	if created != 0 {
+		t.Fatalf("createStorage called %d times for invalid requests, want 0", created)
+	}
+}
+
+func TestRequestBodySizeLimit(t *testing.T) {
+	s := &Server{
+		createStorage: func(string) logic.Storage {
+			return loadErrStorage{err: logic.ErrNotFound}
+		},
+		levels: []byte("#####\n#O..#\n#####\n"),
+	}
+	huge := `{"action":"` + strings.Repeat("a", maxActionBodyBytes+100) + `"}`
+	w := postGame(s, "g", huge)
+	if w.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("huge body status = %d, want 413", w.Code)
+	}
+}
+
+func TestRoutesDoNotExposePprof(t *testing.T) {
+	s := &Server{}
+	w := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/debug/pprof/", nil)
+	s.routes().ServeHTTP(w, req)
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("/debug/pprof/ status = %d, want 404", w.Code)
+	}
+}
+
+type closableStubStorage struct {
+	closed bool
+}
+
+func (c *closableStubStorage) Save(gs logic.GameState) error { return nil }
+func (c *closableStubStorage) Load() (logic.GameState, error) {
+	return logic.GameState{}, logic.ErrNotFound
+}
+func (c *closableStubStorage) Close() error {
+	c.closed = true
+	return nil
+}
+
+func TestSessionEvictionAndClose(t *testing.T) {
+	var created []*closableStubStorage
+	s := &Server{
+		maxSessions: 2,
+		createStorage: func(string) logic.Storage {
+			st := &closableStubStorage{}
+			created = append(created, st)
+			return st
+		},
+		levels: []byte("#####\n#O..#\n#####\n"),
+	}
+
+	for _, id := range []string{"g1", "g2", "g3"} {
+		w := postGame(s, id, `{"action":"."}`)
+		if w.Code != http.StatusOK {
+			t.Fatalf("%s status = %d", id, w.Code)
+		}
+	}
+	if !created[0].closed {
+		t.Fatal("expected oldest idle session g1 storage to be closed on eviction")
+	}
+	if created[1].closed || created[2].closed {
+		t.Fatal("expected recent sessions g2 and g3 to remain open")
+	}
+	s.Close()
+	if !created[1].closed || !created[2].closed {
+		t.Fatal("expected Close() to close remaining sessions")
+	}
+}
