@@ -46,7 +46,7 @@ fix: format
 test: test-go test-js
 
 test-go:
-	go test ./...
+	go test -race ./...
 
 test-js:
 	npm --prefix data/app test

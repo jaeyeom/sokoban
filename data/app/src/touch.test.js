@@ -79,9 +79,10 @@ test("mobile quadrant taps post the matching action", { timeout: 60000 }, async 
   const posts = [];
   const server = await startServer(posts);
   const port = server.address().port;
-  const browser = await chromium.launch({ headless: true });
+  let browser;
   const pageErrors = [];
   try {
+    browser = await chromium.launch({ headless: true });
     const context = await browser.newContext({
       viewport: { width: 390, height: 844 },
       isMobile: true,
@@ -127,7 +128,9 @@ test("mobile quadrant taps post the matching action", { timeout: 60000 }, async 
     }
     assert.deepEqual(actions, ["right", "left", "up", "down"]);
   } finally {
-    await browser.close();
+    if (browser) {
+      await browser.close();
+    }
     await new Promise((resolve, reject) => {
       server.close((error) => (error ? reject(error) : resolve()));
     });
