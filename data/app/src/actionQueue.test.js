@@ -39,3 +39,28 @@ test("a failed action does not block the next one", async () => {
   await second;
   assert.deepEqual(events, ["fail", "next"]);
 });
+
+test("clear drops pending queued actions without blocking future ones", async () => {
+  const enqueue = createActionQueue();
+  const events = [];
+  let releaseFirst;
+  const gate = new Promise((resolve) => {
+    releaseFirst = resolve;
+  });
+  const first = enqueue(async () => {
+    events.push("right");
+    await gate;
+    enqueue.clear();
+  });
+  const second = enqueue(async () => {
+    events.push("undo");
+  });
+  await Promise.resolve();
+  releaseFirst();
+  await first;
+  await second;
+  await enqueue(async () => {
+    events.push("resync");
+  });
+  assert.deepEqual(events, ["right", "resync"]);
+});

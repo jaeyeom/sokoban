@@ -6,6 +6,7 @@ import actionQueue from './actionQueue';
 class Game {
   constructor(config) {
     this.config = config;
+    this.version = null;
     this.game = new Phaser.Game(config);
     this.enqueue = actionQueue.createActionQueue();
   }
@@ -84,7 +85,7 @@ class Game {
   }
 
   handleKeyPress(event) {
-    if (event.ctrlKey || event.altKey || event.metaKey || event.shiftKey) {
+    if (event.repeat || event.ctrlKey || event.altKey || event.metaKey || event.shiftKey) {
       return;
     }
 
@@ -117,22 +118,51 @@ class Game {
     this.enqueue(() => this.postAction(action));
   }
 
+  applyState(data) {
+    if (typeof data.version === 'number') {
+      this.version = data.version;
+    }
+    if (data.grid) {
+      this.config.level = data.current;
+      this.renderMap(data.grid.trimEnd().split('\n'));
+    }
+  }
+
   postAction(action) {
-    return fetch(window.location.href, {
+    const payload = { action: action };
+    if (action !== '.' && action !== '' && this.version !== null) {
+      payload.version = this.version;
+    }
+    return fetch(window.location.pathname, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json'
       },
-      body: JSON.stringify({ action: action })
+      body: JSON.stringify(payload)
     })
-      .then(response => response.json())
-      .then(data => {
-        if (data.grid) {
-          this.config.level = data.current;
-          this.renderMap(data.grid.trimEnd().split('\n'));
+      .then(response => {
+        if (response.status === 409) {
+          // Another tab or instance changed the board; drop stale queued inputs and sync.
+          this.enqueue.clear();
+          return response.json().then(data => {
+            this.applyState(data);
+          });
         }
+        if (!response.ok) {
+          throw new Error('HTTP ' + response.status);
+        }
+        return response.json().then(data => {
+          this.applyState(data);
+        });
       })
-      .catch(error => console.error('Error:', error));
+      .catch(error => {
+        console.error('Error:', error);
+        // Drop queued follow-up actions (e.g. undo behind a failed move) and resync state.
+        this.enqueue.clear();
+        if (action !== '.' && action !== '') {
+          this.sendAction('.');
+        }
+      });
   }
 }
 

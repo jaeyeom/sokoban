@@ -45,7 +45,6 @@ type Server struct {
 	levels        []byte
 	tileset       []byte
 	index         []byte
-	gameApp       []byte
 	bundle        []byte
 }
 
@@ -475,12 +474,6 @@ func (s *Server) routes() *http.ServeMux {
 			log.Printf("write tileset: %v", err)
 		}
 	})
-	mux.HandleFunc("/app/game.js", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/javascript")
-		if _, err := w.Write(s.gameApp); err != nil {
-			log.Printf("write game.js: %v", err)
-		}
-	})
 	mux.HandleFunc("/app/dist/bundle.js", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/javascript")
 		if _, err := w.Write(s.bundle); err != nil {
@@ -496,7 +489,6 @@ func main() {
 	levels := must.Bytes(os.ReadFile(path.Join(*dataPath, "levels.txt")))
 	tileset := must.Bytes(os.ReadFile(path.Join(*dataPath, "assets/tileset.png")))
 	index := must.Bytes(os.ReadFile(path.Join(*dataPath, "index.html")))
-	gameApp := must.Bytes(os.ReadFile(path.Join(*dataPath, "app/game.js")))
 	bundle := must.Bytes(os.ReadFile(path.Join(*dataPath, "app/dist/bundle.js")))
 
 	bucket := os.Getenv("BUCKET")
@@ -520,7 +512,6 @@ func main() {
 		levels:        levels,
 		tileset:       tileset,
 		index:         index,
-		gameApp:       gameApp,
 		bundle:        bundle,
 	}
 	defer s.Close()
