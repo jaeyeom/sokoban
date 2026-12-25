@@ -5,6 +5,7 @@ go 1.22.3
 require (
 	cloud.google.com/go/storage v1.41.0
 	github.com/jaeyeom/sugo v1.0.0
+	google.golang.org/api v0.178.0
 )
 
 require (
@@ -35,7 +36,6 @@ require (
 	golang.org/x/sys v0.19.0 // indirect
 	golang.org/x/text v0.14.0 // indirect
 	golang.org/x/time v0.5.0 // indirect
-	google.golang.org/api v0.178.0 // indirect
 	google.golang.org/genproto v0.0.0-20240401170217-c3f982113cda // indirect
 	google.golang.org/genproto/googleapis/api v0.0.0-20240506185236-b8a5c65736ae // indirect
 	google.golang.org/genproto/googleapis/rpc v0.0.0-20240429193739-8cf5692501f6 // indirect

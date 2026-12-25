@@ -6,10 +6,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"testing"
+	"time"
 
 	"cloud.google.com/go/storage"
 	"github.com/jaeyeom/sokoban/logic"
+	"google.golang.org/api/googleapi"
 )
 
 type InMemoryGCSObject struct {
@@ -201,13 +204,18 @@ func TestStorageLoadMissingObject(t *testing.T) {
 
 func TestDelayedStorage(t *testing.T) {
 	storage := &CountingStorage{}
-	storage.Save(logic.GameState{})
+	if err := storage.Save(logic.GameState{}); err != nil {
+		t.Fatal(err)
+	}
 	if storage.SaveCount != 1 {
 		t.Errorf("SaveCount = %d, want 1", storage.SaveCount)
 	}
 	updateChan := make(chan UpdateRequest)
 	delayedStorage := NewDelayedStorage(context.Background(), storage, updateChan)
-	delayedStorage.Save(logic.GameState{})
+	defer func() { _ = delayedStorage.Close() }()
+	if err := delayedStorage.Save(logic.GameState{}); err != nil {
+		t.Fatal(err)
+	}
 	if storage.SaveCount != 2 {
 		t.Errorf("SaveCount = %d, want 2", storage.SaveCount)
 	}
@@ -225,5 +233,197 @@ func TestDelayedStorage(t *testing.T) {
 	<-done
 	if storage.SaveCount != 2 {
 		t.Errorf("SaveCount = %d, want 2", storage.SaveCount)
+	}
+}
+
+type failingWriterFactory struct {
+	writeErr      error
+	closeErr      error
+	ctxCanceledOn bool
+}
+
+func (f *failingWriterFactory) NewReader(ctx context.Context) (io.ReadCloser, error) {
+	return nil, storage.ErrObjectNotExist
+}
+
+func (f *failingWriterFactory) NewWriter(ctx context.Context) io.WriteCloser {
+	return &failingWriter{ctx: ctx, f: f}
+}
+
+type failingWriter struct {
+	ctx context.Context
+	f   *failingWriterFactory
+}
+
+func (w *failingWriter) Write(p []byte) (int, error) {
+	if w.f.writeErr != nil {
+		return 0, w.f.writeErr
+	}
+	return len(p), nil
+}
+
+func (w *failingWriter) Close() error {
+	if w.ctx.Err() != nil {
+		w.f.ctxCanceledOn = true
+	}
+	return w.f.closeErr
+}
+
+func TestStorageSaveReturnsWriterCloseError(t *testing.T) {
+	boom := errors.New("gcs close failed")
+	s := NewStorage(&failingWriterFactory{closeErr: boom})
+	err := s.Save(logic.GameState{Current: 1})
+	if !errors.Is(err, boom) {
+		t.Fatalf("Save err = %v, want %v", err, boom)
+	}
+}
+
+func TestStorageSaveCancelsContextOnWriteError(t *testing.T) {
+	boom := errors.New("write error")
+	f := &failingWriterFactory{writeErr: boom}
+	s := NewStorage(f)
+	// Write enough incompressible/board data or trigger gzip flush error on ww.Close().
+	err := s.Save(logic.GameState{Current: 1})
+	if !errors.Is(err, boom) {
+		t.Fatalf("Save err = %v, want %v", err, boom)
+	}
+	if !f.ctxCanceledOn {
+		t.Fatal("expected writer context to be canceled before Close on write error")
+	}
+}
+
+func TestIsPreconditionFailed(t *testing.T) {
+	if !isPreconditionFailed(&googleapi.Error{Code: http.StatusPreconditionFailed}) {
+		t.Fatal("expected 412 to be treated as precondition failed")
+	}
+	if isPreconditionFailed(&googleapi.Error{Code: http.StatusInternalServerError}) {
+		t.Fatal("expected 500 not to be treated as precondition failed")
+	}
+}
+
+func TestDelayedStorageRecoversFromTransientLoadError(t *testing.T) {
+	boom := errors.New("transient gcs error")
+	underlying := &memoryStorage{loadErr: boom}
+	delayed := NewDelayedStorage(context.Background(), underlying, make(chan UpdateRequest))
+	defer func() { _ = delayed.Close() }()
+
+	if _, err := delayed.Load(); !errors.Is(err, boom) {
+		t.Fatalf("first Load err = %v, want %v", err, boom)
+	}
+	// Transient error clears; subsequent Load should succeed without poison.
+	underlying.loadErr = nil
+	underlying.saved = &logic.GameState{
+		Current:  2,
+		Revision: 5,
+		Boards:   []*logic.Board{logic.NewBoardFromString("#####\n#O..#\n#####")},
+	}
+	loaded, err := delayed.Load()
+	if err != nil {
+		t.Fatalf("second Load err = %v, want nil", err)
+	}
+	if loaded.Current != 2 || loaded.Revision != 5 {
+		t.Fatalf("loaded = %+v, want Current=2 Revision=5", loaded)
+	}
+}
+
+func TestDelayedStorageRollsBackCacheOnSaveFailure(t *testing.T) {
+	underlying := &memoryStorage{}
+	updateChan := make(chan UpdateRequest)
+	delayed := NewDelayedStorage(context.Background(), underlying, updateChan)
+	defer func() { _ = delayed.Close() }()
+
+	initial := logic.GameState{
+		Current:  0,
+		Revision: 1,
+		Boards:   []*logic.Board{logic.NewBoardFromString("#####\n#O..#\n#####")},
+	}
+	if err := delayed.Save(initial); err != nil {
+		t.Fatalf("initial Save: %v", err)
+	}
+
+	boom := errors.New("write failed")
+	underlying.saveErr = boom
+	failed := logic.GameState{
+		Current:  0,
+		Revision: 2,
+		Boards:   []*logic.Board{logic.NewBoardFromString("#####\n#.O.#\n#####")},
+	}
+	if err := delayed.Save(failed); !errors.Is(err, boom) {
+		t.Fatalf("failed Save err = %v, want %v", err, boom)
+	}
+
+	// Clear write error and trigger a periodic flush: the failed Save must NOT be flushed.
+	underlying.saveErr = nil
+	done := make(chan struct{})
+	updateChan <- UpdateRequest{Flush: true, Done: done}
+	<-done
+
+	if underlying.saved.Revision != 1 {
+		t.Fatalf("underlying revision = %d, want 1 (failed save leaked on flush)", underlying.saved.Revision)
+	}
+	loaded, err := delayed.Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if loaded.Revision != 1 {
+		t.Fatalf("cached revision = %d, want 1", loaded.Revision)
+	}
+}
+
+func TestDelayedStorageReloadAndConflictInvalidatesCache(t *testing.T) {
+	underlying := &memoryStorage{
+		saved: &logic.GameState{
+			Current:  0,
+			Revision: 1,
+			Boards:   []*logic.Board{logic.NewBoardFromString("#####\n#O..#\n#####")},
+		},
+	}
+	delayed := NewDelayedStorage(context.Background(), underlying, make(chan UpdateRequest))
+	defer func() { _ = delayed.Close() }()
+
+	// Another instance advances underlying storage.
+	underlying.saved = &logic.GameState{
+		Current:  0,
+		Revision: 3,
+		Boards:   []*logic.Board{logic.NewBoardFromString("#####\n#..O#\n#####")},
+	}
+	// Reload bypasses stale cache.
+	reloaded, err := delayed.Reload()
+	if err != nil {
+		t.Fatalf("Reload: %v", err)
+	}
+	if reloaded.Revision != 3 {
+		t.Fatalf("reloaded revision = %d, want 3", reloaded.Revision)
+	}
+
+	// Conflict on Save invalidates cache so next Load fetches fresh state.
+	underlying.saveErr = logic.ErrConflict
+	if err := delayed.Save(logic.GameState{Current: 0, Revision: 4}); !errors.Is(err, logic.ErrConflict) {
+		t.Fatalf("Save err = %v, want ErrConflict", err)
+	}
+	underlying.saveErr = nil
+	underlying.saved.Revision = 5
+	loaded, err := delayed.Load()
+	if err != nil {
+		t.Fatalf("Load after conflict: %v", err)
+	}
+	if loaded.Revision != 5 {
+		t.Fatalf("loaded revision = %d, want 5", loaded.Revision)
+	}
+}
+
+func TestDelayedStorageClosePreventsDeadlock(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	updateChan := NewUpdateChanContext(ctx, 5*time.Millisecond)
+	delayed := NewDelayedStorage(ctx, &memoryStorage{}, updateChan)
+	cancel()
+	if err := delayed.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if err := delayed.Save(logic.GameState{}); !errors.Is(err, ErrStorageClosed) {
+		t.Fatalf("Save after Close = %v, want ErrStorageClosed", err)
+	}
+	if _, err := delayed.Load(); !errors.Is(err, ErrStorageClosed) {
+		t.Fatalf("Load after Close = %v, want ErrStorageClosed", err)
 	}
 }
