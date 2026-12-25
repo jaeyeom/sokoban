@@ -1,8 +1,9 @@
 package main
 
 import (
+	"encoding/json"
 	"errors"
-	"io"
+	"fmt"
 	"log"
 	"net/http"
 	"net/http/httptest"
@@ -247,19 +248,266 @@ func Test_handleGame(t *testing.T) {
 			"1": &storage,
 		},
 	}
-	s.games["1"].Save()
+	if err := s.games["1"].Save(); err != nil {
+		t.Fatal(err)
+	}
 	for i, tc := range tcs {
 		w := httptest.NewRecorder()
 		req := httptest.NewRequest(tc.method, "/game/1", strings.NewReader(tc.body))
 		s.handleGame(w, req)
-		resp := w.Result()
-		body, _ := io.ReadAll(resp.Body)
-		newStorage := logic.InMemoryStorage{Stored: body}
-		newGame := logic.NewGame(nil, &newStorage)
-		newGame.Load()
 		expected := strings.TrimSpace(tc.expectedCurrentBoard) + "\n"
 		if got := s.games["1"].CurrentBoard().String(); got != expected {
 			t.Errorf("%d. CurrentBoard() = %q; want %q", i, got, expected)
 		}
+	}
+}
+
+type failingSaveStorage struct {
+	mu      sync.Mutex
+	saveErr error
+	saves   int
+	inner   logic.InMemoryStorage
+}
+
+func (f *failingSaveStorage) Save(gs logic.GameState) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.saves++
+	if f.saveErr != nil {
+		return f.saveErr
+	}
+	return f.inner.Save(gs)
+}
+
+func (f *failingSaveStorage) Load() (logic.GameState, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.inner.Stored) == 0 {
+		return logic.GameState{}, logic.ErrNotFound
+	}
+	return f.inner.Load()
+}
+
+func TestSaveFailureRollsBackInMemoryState(t *testing.T) {
+	const layout = "#####\n#O..#\n#####\n"
+	st := &failingSaveStorage{}
+	game := logic.NewGame(logic.NewBoardsFromString(layout), st)
+	s := &Server{
+		games:    map[string]*logic.Game{"g": game},
+		storages: map[string]logic.Storage{"g": st},
+	}
+
+	// First move succeeds.
+	if w := postGame(s, "g", `{"action":"right"}`); w.Code != http.StatusOK {
+		t.Fatalf("first right status = %d body %s", w.Code, w.Body.String())
+	}
+	afterFirst := game.CurrentBoard().String()
+
+	// Next move fails on Save: in-memory state must roll back.
+	st.saveErr = errors.New("gcs write failed")
+	if w := postGame(s, "g", `{"action":"right"}`); w.Code != http.StatusInternalServerError {
+		t.Fatalf("failed save status = %d, want 500", w.Code)
+	}
+	if got := game.CurrentBoard().String(); got != afterFirst {
+		t.Fatalf("board mutated despite failed save:\n%swant:\n%s", got, afterFirst)
+	}
+	if game.Version() != 1 {
+		t.Fatalf("version = %d, want 1", game.Version())
+	}
+
+	// Undo fails on Save: in-memory state must also roll back.
+	if w := postGame(s, "g", `{"action":"undo"}`); w.Code != http.StatusInternalServerError {
+		t.Fatalf("failed undo status = %d, want 500", w.Code)
+	}
+	if got := game.CurrentBoard().String(); got != afterFirst {
+		t.Fatalf("undo mutated board despite failed save:\n%swant:\n%s", got, afterFirst)
+	}
+
+	// Once storage recovers, retrying undo succeeds once and returns to start.
+	st.saveErr = nil
+	if w := postGame(s, "g", `{"action":"undo"}`); w.Code != http.StatusOK {
+		t.Fatalf("retry undo status = %d body %s", w.Code, w.Body.String())
+	}
+	if got := game.CurrentBoard().String(); got != layout {
+		t.Fatalf("board after retry undo:\n%swant:\n%s", got, layout)
+	}
+}
+
+func TestNoOpActionsSkipSave(t *testing.T) {
+	const layout = "#####\n#OX+#\n#####\n"
+	st := &failingSaveStorage{}
+	game := logic.NewGame(logic.NewBoardsFromString(layout), st)
+	s := &Server{
+		games:    map[string]*logic.Game{"g": game},
+		storages: map[string]logic.Storage{"g": st},
+	}
+
+	for _, body := range []string{
+		`{"action":"."}`,
+		`{"action":""}`,
+		`{"action":"left"}`,  // wall
+		`{"action":"undo"}`,  // empty history
+		`{"action":"reset"}`, // no moves
+		`{"action":"next"}`,  // unsolved
+	} {
+		w := postGame(s, "g", body)
+		if w.Code != http.StatusOK {
+			t.Fatalf("%s status = %d body %s", body, w.Code, w.Body.String())
+		}
+	}
+	if st.saves != 0 {
+		t.Fatalf("saves = %d, want 0 for no-op actions", st.saves)
+	}
+}
+
+// sharedCASStore simulates a GCS object with generation checks shared by multiple instances.
+type sharedCASStore struct {
+	mu   sync.Mutex
+	gen  int64
+	data []byte
+}
+
+type instanceStorage struct {
+	shared *sharedCASStore
+	mu     sync.Mutex
+	hasGen bool
+	gen    int64
+}
+
+func (is *instanceStorage) Load() (logic.GameState, error) {
+	return is.Reload()
+}
+
+func (is *instanceStorage) Reload() (logic.GameState, error) {
+	is.shared.mu.Lock()
+	data := append([]byte(nil), is.shared.data...)
+	gen := is.shared.gen
+	is.shared.mu.Unlock()
+
+	is.mu.Lock()
+	is.hasGen = true
+	is.gen = gen
+	is.mu.Unlock()
+
+	if len(data) == 0 {
+		return logic.GameState{}, logic.ErrNotFound
+	}
+	var gs logic.GameState
+	if err := json.Unmarshal(data, &gs); err != nil {
+		return logic.GameState{}, err
+	}
+	return gs, nil
+}
+
+func (is *instanceStorage) Save(gs logic.GameState) error {
+	b, err := json.Marshal(&gs)
+	if err != nil {
+		return err
+	}
+	is.mu.Lock()
+	hasGen := is.hasGen
+	wantGen := is.gen
+	is.mu.Unlock()
+
+	is.shared.mu.Lock()
+	defer is.shared.mu.Unlock()
+	if hasGen && is.shared.gen != wantGen {
+		return logic.ErrConflict
+	}
+	is.shared.gen++
+	is.shared.data = b
+	newGen := is.shared.gen
+
+	is.mu.Lock()
+	is.hasGen = true
+	is.gen = newGen
+	is.mu.Unlock()
+	return nil
+}
+
+func TestMultiInstanceUndoReloadsOnConflict(t *testing.T) {
+	const layout = "#####\n#O..#\n#...#\n#####\n"
+	shared := &sharedCASStore{}
+	newServer := func() *Server {
+		return &Server{
+			createStorage: func(string) logic.Storage {
+				return &instanceStorage{shared: shared}
+			},
+			levels: []byte(layout),
+		}
+	}
+	instA := newServer()
+	instB := newServer()
+
+	// Move 1 (right) hits Instance A.
+	w1 := postGame(instA, "g", `{"action":"right"}`)
+	if w1.Code != http.StatusOK {
+		t.Fatalf("move 1 status = %d body %s", w1.Code, w1.Body.String())
+	}
+	var r1 gameResponse
+	if err := json.Unmarshal(w1.Body.Bytes(), &r1); err != nil {
+		t.Fatal(err)
+	}
+
+	// Move 2 (down) hits Instance B.
+	w2 := postGame(instB, "g", fmt.Sprintf(`{"action":"down","version":%d}`, r1.Version))
+	if w2.Code != http.StatusOK {
+		t.Fatalf("move 2 status = %d body %s", w2.Code, w2.Body.String())
+	}
+	var r2 gameResponse
+	if err := json.Unmarshal(w2.Body.Bytes(), &r2); err != nil {
+		t.Fatal(err)
+	}
+
+	// Move 3 (undo) hits Instance A (whose cache only knew about move 1).
+	// Even without version, CAS conflict forces A to reload and undo move 2 (down),
+	// leaving the player at the position after move 1 (right).
+	w3 := postGame(instA, "g", `{"action":"undo"}`)
+	if w3.Code != http.StatusOK {
+		t.Fatalf("undo status = %d body %s", w3.Code, w3.Body.String())
+	}
+	var r3 gameResponse
+	if err := json.Unmarshal(w3.Body.Bytes(), &r3); err != nil {
+		t.Fatal(err)
+	}
+	if r3.Grid != r1.Grid {
+		t.Fatalf("after cross-instance undo:\n%swant position after move 1:\n%s", r3.Grid, r1.Grid)
+	}
+	if r3.Version != r2.Version+1 {
+		t.Fatalf("version = %d, want %d", r3.Version, r2.Version+1)
+	}
+}
+
+func TestStaleVersionReturnsConflictWithLatestState(t *testing.T) {
+	const layout = "#####\n#O..#\n#####\n"
+	shared := &sharedCASStore{}
+	s := &Server{
+		createStorage: func(string) logic.Storage {
+			return &instanceStorage{shared: shared}
+		},
+		levels: []byte(layout),
+	}
+
+	// Tab 2 moves right (version 0 -> 1).
+	w1 := postGame(s, "g", `{"action":"right","version":0}`)
+	if w1.Code != http.StatusOK {
+		t.Fatalf("tab 2 move status = %d body %s", w1.Code, w1.Body.String())
+	}
+	var r1 gameResponse
+	if err := json.Unmarshal(w1.Body.Bytes(), &r1); err != nil {
+		t.Fatal(err)
+	}
+
+	// Tab 1 (still at version 0) tries to undo; must get 409 and NOT undo Tab 2's move.
+	w2 := postGame(s, "g", `{"action":"undo","version":0}`)
+	if w2.Code != http.StatusConflict {
+		t.Fatalf("stale tab status = %d, want 409; body %s", w2.Code, w2.Body.String())
+	}
+	var r2 gameResponse
+	if err := json.Unmarshal(w2.Body.Bytes(), &r2); err != nil {
+		t.Fatal(err)
+	}
+	if r2.Version != 1 || r2.Grid != r1.Grid {
+		t.Fatalf("conflict response = %+v, want version 1 and grid %q", r2, r1.Grid)
 	}
 }
