@@ -3,6 +3,7 @@ package logic
 
 import (
 	"encoding/json"
+	"fmt"
 	"strings"
 )
 
@@ -145,12 +146,27 @@ func (m PlayerMove) String() string {
 type PlayerMoves []PlayerMove
 
 // NewPlayerMovesFromString returns a new player moves from the given string.
+// Unknown characters are ignored.
 func NewPlayerMovesFromString(s string) PlayerMoves {
 	var pm PlayerMoves
 	for _, r := range s {
-		pm = append(pm, playerMoveEncoding[r])
+		if m, ok := playerMoveEncoding[r]; ok {
+			pm = append(pm, m)
+		}
 	}
 	return pm
+}
+
+func parsePlayerMoves(s string) (PlayerMoves, error) {
+	var pm PlayerMoves
+	for _, r := range s {
+		m, ok := playerMoveEncoding[r]
+		if !ok {
+			return nil, fmt.Errorf("invalid player move encoding %q", r)
+		}
+		pm = append(pm, m)
+	}
+	return pm, nil
 }
 
 // Pushed returns a new player moves with the given player move pushed.
@@ -187,6 +203,9 @@ type Board struct {
 // NewBoardFromStringLines returns a new board from the given string lines.
 // Please see NewBoardFromString for the format of the string.
 func NewBoardFromStringLines(lines []string) *Board {
+	if len(lines) == 0 {
+		return &Board{grid: NewGrid[Tile](Vec2D{0, 0}, nil), playerPos: Vec2D{-1, -1}}
+	}
 	NormalizeBoardStringLines(lines)
 	rows, cols := len(lines), len(lines[0])
 	grid := NewGrid[Tile](Vec2D{rows, cols}, nil)
@@ -208,6 +227,24 @@ func NewBoardFromStringLines(lines []string) *Board {
 		}
 	}
 	return &Board{grid, playerPos, numBoxes, numBoxesOnTargets, nil}
+}
+
+// Clone returns a deep copy of the board.
+func (b *Board) Clone() *Board {
+	moves := make(PlayerMoves, len(b.playerMoves))
+	copy(moves, b.playerMoves)
+	return &Board{
+		grid:              b.grid.Clone(),
+		playerPos:         b.playerPos,
+		numBoxes:          b.numBoxes,
+		numBoxesOnTargets: b.numBoxesOnTargets,
+		playerMoves:       moves,
+	}
+}
+
+// MoveCount returns the number of recorded player moves on this board.
+func (b *Board) MoveCount() int {
+	return len(b.playerMoves)
 }
 
 // NewBoardFromString returns a new board from the given string. The string
@@ -261,6 +298,9 @@ func DirectionName(dir Vec2D) string {
 
 func (b *Board) moveBox(pos, dir Vec2D) bool {
 	nextPos := pos.Add(dir)
+	if !b.grid.InBounds(pos) || !b.grid.InBounds(nextPos) {
+		return false
+	}
 	t := b.grid.Get(nextPos)
 	if t.IsWall() || t.IsBox() {
 		return false
@@ -278,6 +318,9 @@ func (b *Board) moveBox(pos, dir Vec2D) bool {
 }
 
 func (b *Board) setPlayerPos(pos Vec2D) {
+	if !b.grid.InBounds(b.playerPos) || !b.grid.InBounds(pos) {
+		return
+	}
 	b.grid.Set(b.playerPos, b.grid.Get(b.playerPos).RemovePlayer())
 	b.grid.Set(pos, b.grid.Get(pos).AddPlayer())
 	b.playerPos = pos
@@ -301,8 +344,15 @@ func (b *Board) UnmarshalJSON(data []byte) error {
 	if err := json.Unmarshal(data, &board); err != nil {
 		return err
 	}
+	if strings.TrimSpace(board.Grid) == "" {
+		return fmt.Errorf("empty board grid")
+	}
+	moves, err := parsePlayerMoves(board.PlayerMoves)
+	if err != nil {
+		return err
+	}
 	newBoard := NewBoardFromString(board.Grid)
-	newBoard.playerMoves = NewPlayerMovesFromString(board.PlayerMoves)
+	newBoard.playerMoves = moves
 	*b = *newBoard
 	return nil
 }
@@ -314,6 +364,9 @@ func (b *Board) UnmarshalJSON(data []byte) error {
 func (b *Board) MovePlayer(dir Vec2D) (result PlayerMoveResult) {
 	pos := b.playerPos
 	nextPos := pos.Add(dir)
+	if !b.grid.InBounds(pos) || !b.grid.InBounds(nextPos) {
+		return PlayerMoveFailed
+	}
 	t := b.grid.Get(nextPos)
 	if t.IsWall() {
 		return PlayerMoveFailed
@@ -344,6 +397,9 @@ func (b *Board) UndoPlayerMove() (move PlayerMove) {
 	oppositeDir := move.Dir.Opposite()
 	originalPos := b.playerPos
 	undoPos := originalPos.Add(oppositeDir)
+	if !b.grid.InBounds(undoPos) {
+		return PlayerMove{}
+	}
 	b.setPlayerPos(undoPos)
 	if move.Result == PlayerPushedBox {
 		boxPos := originalPos.Add(move.Dir)
@@ -355,7 +411,7 @@ func (b *Board) UndoPlayerMove() (move PlayerMove) {
 
 // IsSolved returns true if all the boxes are on the target.
 func (b *Board) IsSolved() bool {
-	return b.numBoxes-b.numBoxesOnTargets == 0
+	return b.numBoxes > 0 && b.numBoxes-b.numBoxesOnTargets == 0
 }
 
 // Reset

@@ -71,3 +71,26 @@ func TestGrid_Set(t *testing.T) {
 		}
 	}
 }
+
+func TestGrid_BoundsAndClone(t *testing.T) {
+	grid := NewGrid(Vec2D{2, 2}, []int{1, 2, 3, 4})
+	outOfBounds := []Vec2D{{-1, 0}, {0, -1}, {2, 0}, {0, 2}, {1, 2}}
+	for _, pos := range outOfBounds {
+		if grid.InBounds(pos) {
+			t.Errorf("InBounds(%v) = true, want false", pos)
+		}
+		if got := grid.Get(pos); got != 0 {
+			t.Errorf("Get(%v) = %d, want 0", pos, got)
+		}
+		grid.Set(pos, 99)
+	}
+	if got := grid.Get(Vec2D{1, 0}); got != 3 {
+		t.Errorf("out-of-bounds Set wrapped into row 1: got %d, want 3", got)
+	}
+
+	cp := grid.Clone()
+	cp.Set(Vec2D{0, 0}, 42)
+	if grid.Get(Vec2D{0, 0}) != 1 {
+		t.Errorf("Clone shares backing slice: original changed to %d", grid.Get(Vec2D{0, 0}))
+	}
+}

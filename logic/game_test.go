@@ -2,6 +2,7 @@ package logic
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -116,10 +117,14 @@ func ExampleGame() {
 		}
 	}
 	save := func() {
-		game.Save()
+		if err := game.Save(); err != nil {
+			panic(err)
+		}
 	}
 	load := func() {
-		game.Load()
+		if err := game.Load(); err != nil {
+			panic(err)
+		}
 	}
 	printCurrent()
 	sequence(
@@ -231,4 +236,51 @@ func ExampleGame() {
 	// #@X.#
 	// #...#
 	// #####
+}
+
+func TestGameLoadRejectsNegativeCurrent(t *testing.T) {
+	storage := &InMemoryStorage{}
+	if err := storage.Save(GameState{
+		Current: -1,
+		Boards:  NewBoardsFromString("#####\n#O..#\n#####"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	game := NewGame(NewBoardsFromString("#####\n#O..#\n#####"), storage)
+	if err := game.Load(); !errors.Is(err, ErrInvalidGameState) {
+		t.Fatalf("Load err = %v, want ErrInvalidGameState", err)
+	}
+}
+
+func TestGameSnapshotRestoreAndRevision(t *testing.T) {
+	game := NewGame(NewBoardsFromString("#####\n#OX+#\n#####\n\n#####\n#O..#\n#####"), &InMemoryStorage{})
+	if game.Version() != 0 {
+		t.Fatalf("initial version = %d, want 0", game.Version())
+	}
+	// Blocked move does not change revision.
+	if game.Move(West) {
+		t.Fatal("Move(West) into wall returned true")
+	}
+	if game.Version() != 0 {
+		t.Fatalf("version after blocked move = %d, want 0", game.Version())
+	}
+
+	snap := game.Snapshot()
+	if !game.Move(East) {
+		t.Fatal("Move(East) returned false")
+	}
+	if game.Version() != 1 {
+		t.Fatalf("version after move = %d, want 1", game.Version())
+	}
+	game.Restore(snap)
+	if game.Version() != 0 {
+		t.Fatalf("version after restore = %d, want 0", game.Version())
+	}
+	if game.CurrentBoard().MoveCount() != 0 {
+		t.Fatalf("move count after restore = %d, want 0", game.CurrentBoard().MoveCount())
+	}
+	want := NewBoardFromString("#####\n#OX+#\n#####").String()
+	if got := game.CurrentBoard().String(); got != want {
+		t.Fatalf("board after restore:\n%swant:\n%s", got, want)
+	}
 }

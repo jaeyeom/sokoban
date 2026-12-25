@@ -364,3 +364,37 @@ func ExampleNormalizeBoardStringLines() {
 	// ....#.....#########
 	// ....#######........
 }
+
+func TestBoard_BoundsAndValidation(t *testing.T) {
+	// Open-sided board must not panic or wrap across rows.
+	board := NewBoardFromString(".O\n..")
+	if got := board.MovePlayer(East); got != PlayerMoveFailed {
+		t.Fatalf("MovePlayer(East) at right edge = %v, want PlayerMoveFailed", got)
+	}
+	if got := board.MovePlayer(North); got != PlayerMoveFailed {
+		t.Fatalf("MovePlayer(North) at top edge = %v, want PlayerMoveFailed", got)
+	}
+	if board.IsSolved() {
+		t.Fatal("board with 0 boxes should not be solved")
+	}
+
+	// Empty lines must not panic.
+	empty := NewBoardFromStringLines(nil)
+	if got := empty.MovePlayer(East); got != PlayerMoveFailed {
+		t.Fatalf("empty board MovePlayer = %v, want PlayerMoveFailed", got)
+	}
+
+	// Unknown runes are ignored by NewPlayerMovesFromString.
+	if got := NewPlayerMovesFromString("e?S!"); got.String() != "eS" {
+		t.Fatalf("NewPlayerMovesFromString = %q, want %q", got.String(), "eS")
+	}
+
+	// UnmarshalJSON rejects invalid playerMoves and empty grids.
+	var decoded Board
+	if err := json.Unmarshal([]byte(`{"grid":"#####\n#O..#\n#####\n","playerMoves":"e?"}`), &decoded); err == nil {
+		t.Fatal("expected error for invalid playerMoves")
+	}
+	if err := json.Unmarshal([]byte(`{"grid":"","playerMoves":""}`), &decoded); err == nil {
+		t.Fatal("expected error for empty grid")
+	}
+}

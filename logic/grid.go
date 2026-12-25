@@ -33,12 +33,31 @@ func (g Grid[T]) Size() Vec2D {
 	return g.size
 }
 
-// Get returns the value at the given position.
+// InBounds returns true if pos is within the grid dimensions.
+func (g Grid[T]) InBounds(pos Vec2D) bool {
+	return pos[0] >= 0 && pos[0] < g.size[0] && pos[1] >= 0 && pos[1] < g.size[1]
+}
+
+// Clone returns a deep copy of the grid.
+func (g Grid[T]) Clone() *Grid[T] {
+	cp := make([]T, len(g.data))
+	copy(cp, g.data)
+	return &Grid[T]{size: g.size, data: cp}
+}
+
+// Get returns the value at the given position, or the zero value if out of bounds.
 func (g Grid[T]) Get(pos Vec2D) T {
+	if !g.InBounds(pos) {
+		var zero T
+		return zero
+	}
 	return g.data[pos[0]*g.size[1]+pos[1]]
 }
 
-// Set sets the value at the given position.
+// Set sets the value at the given position if it is within bounds.
 func (g Grid[T]) Set(pos Vec2D, val T) {
+	if !g.InBounds(pos) {
+		return
+	}
 	g.data[pos[0]*g.size[1]+pos[1]] = val
 }
